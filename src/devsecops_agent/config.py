@@ -21,9 +21,10 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_DEFAULT_MODEL: str = "qwen2.5-coder:7b"
     HOSTED_LLM_API_KEY: Optional[str] = None
-    HOSTED_LLM_MODEL: str = "gpt-4o"
+    OPENAI_API_KEY: Optional[str] = None
+    HOSTED_LLM_MODEL: str = "gpt-4o-mini"
     GEMINI_API_KEY: Optional[str] = None
-    GEMINI_MODEL: str = "gemini-2.5-pro"
+    GEMINI_MODEL: str = "gemini-2.5-flash"
 
     # Orchestrator Policy
     MAX_PATCH_ATTEMPTS: int = 3

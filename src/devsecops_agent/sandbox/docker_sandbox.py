@@ -21,7 +21,7 @@ class DockerSandbox(BaseSandbox):
     Mounts or copies workspace into an ephemeral Docker container.
     """
 
-    DEFAULT_IMAGE = "python:3.11-slim"
+    DEFAULT_IMAGE = "devsecops-sandbox:latest"
 
     def __init__(self, workspace_path: str, timeout: int = 45, image: Optional[str] = None):
         super().__init__(workspace_path, timeout)

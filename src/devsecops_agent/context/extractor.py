@@ -14,6 +14,26 @@ class ContextExtractor:
     def __init__(self, repo_path: str):
         self.repo_path = Path(repo_path).resolve()
 
+    def get_git_diff(self, base_ref: Optional[str] = None, head_ref: Optional[str] = None) -> str:
+        """
+        Extracts PR diff natively from Git repository history or branches.
+        """
+        import subprocess
+        cmd = ["git", "diff"]
+        if base_ref and head_ref:
+            cmd.append(f"{base_ref}...{head_ref}")
+        elif base_ref:
+            cmd.append(base_ref)
+        else:
+            # Check for working tree or staged diff first
+            diff_res = subprocess.run(["git", "diff", "HEAD"], cwd=str(self.repo_path), capture_output=True, text=True)
+            if diff_res.stdout.strip():
+                return diff_res.stdout
+            cmd.append("HEAD~1")
+
+        res = subprocess.run(cmd, cwd=str(self.repo_path), capture_output=True, text=True)
+        return res.stdout
+
     def parse_diff_hunks(self, diff_text: str) -> Dict[str, List[Tuple[int, int, str]]]:
         """
         Parses a unified diff into modified file paths and their changed line ranges.

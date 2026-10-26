@@ -51,6 +51,9 @@ class ContextExtractor:
         for line in diff_text.splitlines():
             file_match = diff_header_pattern.match(line)
             if file_match:
+                if current_file and current_hunk_lines:
+                    files_modified[current_file].append((current_start, current_count, "\n".join(current_hunk_lines)))
+                    current_hunk_lines = []
                 current_file = file_match.group(1).strip()
                 files_modified.setdefault(current_file, [])
                 continue
@@ -144,7 +147,10 @@ class ContextExtractor:
         candidate_counter = 1
 
         for rel_file, hunks in parsed_diffs.items():
+            norm_path = rel_file.replace("\\", "/").lower()
             if not rel_file.endswith(".py"):
+                continue
+            if norm_path.startswith("test_") or "/test" in norm_path or norm_path.endswith("_test.py"):
                 continue
 
             all_lines: List[int] = []

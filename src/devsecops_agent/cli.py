@@ -19,7 +19,7 @@ console = Console()
 
 @app.command()
 def scan(
-    repo: str = typer.Option(".", help="Path to target git repository or codebase"),
+    repo: str = typer.Option(".", help="Path to local repository or remote GitHub git URL"),
     base_branch: Optional[str] = typer.Option(None, help="Base Git branch (e.g. main)"),
     head_branch: Optional[str] = typer.Option(None, help="Head/PR Git branch (e.g. feature/pr)"),
     diff_file: Optional[str] = typer.Option(None, help="Optional path to static diff file (fallback)"),
@@ -27,6 +27,8 @@ def scan(
     driver: str = typer.Option("docker", help="Sandbox driver: docker, auto, or local"),
     provider: Optional[str] = typer.Option(None, help="LLM Provider: gemini, openai, ollama, or mock"),
     api_key: Optional[str] = typer.Option(None, help="API Key for hosted LLM provider"),
+    apply_to_repo: bool = typer.Option(True, help="Apply verified patches directly to target repository"),
+    create_branch: bool = typer.Option(True, help="Create a git remediation branch and commit verified patch"),
     output_report: Optional[str] = typer.Option("reports/remediation_report.md", help="Path to write output markdown report")
 ):
     """
@@ -37,10 +39,20 @@ def scan(
         "[bold cyan]Autonomous Multi-Agent DevSecOps Framework[/bold cyan] [green](CET Group 14)[/green]"
     )
 
-    repo_path = Path(repo).resolve()
-    if not repo_path.exists():
-        console.print(f"[bold red]Error:[/bold red] Repository path '{repo}' not found.")
-        raise typer.Exit(code=1)
+    # 1. Handle remote Git repository URL (e.g. https://github.com/...)
+    temp_clone_dir = None
+    if repo.startswith("http://") or repo.startswith("https://") or repo.startswith("git@"):
+        import tempfile
+        import subprocess
+        temp_clone_dir = tempfile.mkdtemp(prefix="devsecops_repo_")
+        console.print(f"• Cloning remote repository [italic]{repo}[/italic] into sandbox workspace...")
+        subprocess.run(["git", "clone", repo, temp_clone_dir], check=True)
+        repo_path = Path(temp_clone_dir).resolve()
+    else:
+        repo_path = Path(repo).resolve()
+        if not repo_path.exists():
+            console.print(f"[bold red]Error:[/bold red] Repository path '{repo}' not found.")
+            raise typer.Exit(code=1)
 
     # Configure LLM provider override if specified
     if provider:
@@ -113,6 +125,40 @@ def scan(
         )
 
     console.print(table)
+
+    # Apply verified patches to repository and create remediation Git branch
+    if apply_to_repo and report.successfully_remediated > 0:
+        import subprocess
+        for rec in report.records:
+            if rec.status == PipelineStage.REMEDIATION_SUCCESS and rec.final_verified_patch:
+                patch = rec.final_verified_patch
+                console.print(f"\n[bold green]Applying verified patch for {rec.candidate.id}...[/bold green]")
+                
+                # 1. Write patched file contents to actual repository on disk
+                for rel_path, content in patch.modified_files.items():
+                    target_file_path = repo_path / rel_path
+                    target_file_path.parent.mkdir(parents=True, exist_ok=True)
+                    target_file_path.write_text(content, encoding="utf-8")
+                    console.print(f"  • Updated file on disk: [bold cyan]{rel_path}[/bold cyan]")
+
+                # 2. Create Git remediation branch and commit fix if inside a Git repository
+                if create_branch and (repo_path / ".git").exists():
+                    try:
+                        branch_name = f"remediation/{rec.candidate.id.lower()}-fix"
+                        subprocess.run(["git", "checkout", "-B", branch_name], cwd=str(repo_path), capture_output=True, check=True)
+                        for rel_path in patch.modified_files.keys():
+                            subprocess.run(["git", "add", rel_path], cwd=str(repo_path), capture_output=True, check=True)
+                        commit_msg = (
+                            f"fix(security): autonomous remediation for {rec.candidate.id}\n\n"
+                            f"OWASP Classification: {rec.candidate.owasp_category.value}\n"
+                            f"Root Cause: {patch.root_cause_analysis}\n"
+                            f"Verified non-regressive by Autonomous DevSecOps Multi-Agent Framework."
+                        )
+                        subprocess.run(["git", "commit", "-m", commit_msg], cwd=str(repo_path), capture_output=True, check=True)
+                        console.print(f"  • Created Git remediation branch: [bold green]{branch_name}[/bold green]")
+                        console.print(f"  • Committed verified patch with signature to Git history.")
+                    except Exception as ge:
+                        console.print(f"[yellow]Notice: Could not automatically commit to Git branch: {ge}[/yellow]")
 
     if output_report:
         out_p = Path(output_report)

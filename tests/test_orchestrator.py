@@ -37,10 +37,13 @@ def test_orchestrator_handles_false_positive(tmp_path):
 
 
 def test_orchestrator_full_remediation_loop(tmp_path):
-    app_code = """from flask import Flask
+    app_code = """import sqlite3
+from flask import Flask
 app = Flask(__name__)
 def query(uid):
-    return f"SELECT * FROM items WHERE id = {uid}"
+    return sqlite3.connect("items.db").execute(
+        f"SELECT * FROM items WHERE id = {uid}"
+    ).fetchall()
 """
     test_code = """def test_dummy_feature():
     assert True

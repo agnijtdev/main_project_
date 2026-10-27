@@ -88,9 +88,21 @@ SANDBOX_DRIVER=auto        # Options: 'auto', 'docker', 'local'
 ## 💻 CLI Usage
 
 ### 1. Scan a Pull Request or Diff
-```bash
-devsecops-agent scan --repo . --diff-file pr.diff --test-cmd "pytest" --output-report report.md
+From PowerShell, scan the feature branch while `main` is checked out:
+
+```powershell
+python -m devsecops_agent.cli scan `
+  --repo . `
+  --base-branch main `
+  --head-branch feature/vulnerable-user-lookup `
+  --driver docker `
+  --test-cmd "pytest test_demo_app.py" `
+  --output-report reports/remediation_report.md
 ```
+
+The scan reads and tests the PR-head branch in an isolated snapshot. If a vulnerability is confirmed and its patch passes the exploit retest, regression suite, and Critic audit, the CLI creates a separate local branch named `vulnerability/remediation-*`, based on the PR head. It commits the verified file changes in a separate checkout and leaves `main` and the feature branch unchanged. The report prints the generated branch and checkout path. The branch is local and is not pushed automatically.
+
+To scan a diff file, create it first with `git diff --output=pr.diff main...feature/vulnerable-user-lookup`, then pass `--diff-file pr.diff`.
 
 ### 2. View System Version
 ```bash

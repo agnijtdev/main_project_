@@ -129,6 +129,14 @@ class OrchestrationPipeline:
             record.status = PipelineStage.EXPLOITATION_ATTEMPTED
 
             if not exploit_report.confirmed:
+                if exploit_report.metadata.get("inconclusive"):
+                    logger.warning(
+                        "Candidate %s could not be classified because its exploit probe failed: %s",
+                        candidate.id,
+                        exploit_report.raw_evidence,
+                    )
+                    record.status = PipelineStage.FAILED_REMEDIATION
+                    return record
                 # Algorithm 1 line 17: MarkAsFalsePositive(P)
                 logger.info(f"Candidate {candidate.id} could not be exploited. Flagged as FALSE POSITIVE.")
                 record.is_false_positive = True
@@ -250,8 +258,15 @@ class OrchestrationPipeline:
             lines.append(f"- **Target File:** `{cand.target_file}` (Lines {cand.line_numbers})")
             lines.append(f"- **Final Status:** **{rec.status.value}**")
 
+            if rec.exploit_report:
+                lines.append(f"- **Exploit Probe:** {rec.exploit_report.reasoning}")
+                if rec.exploit_report.raw_evidence:
+                    lines.extend(["```text", rec.exploit_report.raw_evidence[:2000], "```"])
+
             if rec.is_false_positive:
                 lines.append("> [!NOTE] Dynamic exploit execution failed to reproduce an exploit or crash. Safely marked as false positive.")
+            elif rec.exploit_report and rec.exploit_report.metadata.get("inconclusive"):
+                lines.append("> [!WARNING] Exploit verification was inconclusive. The candidate is not classified as a false positive.")
             elif rec.final_verified_patch:
                 lines.append("> [!IMPORTANT] Vulnerability confirmed, remediated, and verified non-regressive!")
                 lines.append(f"**Root Cause Analysis:** {rec.final_verified_patch.root_cause_analysis}")

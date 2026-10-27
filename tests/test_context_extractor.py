@@ -26,6 +26,25 @@ def test_parse_diff_hunks(tmp_path):
     assert count == 4
 
 
+def test_parse_diff_hunks_flushes_file_boundary(tmp_path):
+    second_diff = """diff --git a/second.py b/second.py
+index abc1234..def5678 100644
+--- a/second.py
++++ b/second.py
+@@ -1,1 +1,2 @@
+-old_value = 1
++query = "SELECT * FROM users WHERE username = 'x'"
++execute(query)
+"""
+    extractor = ContextExtractor(str(tmp_path))
+    hunks = extractor.parse_diff_hunks(SAMPLE_DIFF + second_diff)
+
+    assert len(hunks["app.py"]) == 1
+    assert "SELECT" in hunks["app.py"][0][2]
+    assert len(hunks["second.py"]) == 1
+    assert "execute(query)" in hunks["second.py"][0][2]
+
+
 def test_extract_ast_context(tmp_path):
     file_content = """import sqlite3
 from flask import Flask

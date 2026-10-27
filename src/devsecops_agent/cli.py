@@ -1,5 +1,9 @@
-import os
-import sys
+import io
+import re
+import subprocess
+import tarfile
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 import typer
@@ -27,8 +31,11 @@ def scan(
     driver: str = typer.Option("docker", help="Sandbox driver: docker, auto, or local"),
     provider: Optional[str] = typer.Option(None, help="LLM Provider: gemini, openai, ollama, or mock"),
     api_key: Optional[str] = typer.Option(None, help="API Key for hosted LLM provider"),
-    apply_to_repo: bool = typer.Option(True, help="Apply verified patches directly to target repository"),
-    create_branch: bool = typer.Option(True, help="Create a git remediation branch and commit verified patch"),
+    create_branch: bool = typer.Option(
+        True,
+        "--create-branch/--no-create-branch",
+        help="Create a separate committed remediation branch after verification.",
+    ),
     output_report: Optional[str] = typer.Option("reports/remediation_report.md", help="Path to write output markdown report")
 ):
     """
@@ -91,21 +98,51 @@ def scan(
         console.print("[yellow]No code changes detected in the specified Git range.[/yellow]")
         return
 
+    # Read and execute the PR head tree even when main is checked out.
+    analysis_path = repo_path
+    snapshot = None
+    if head_branch:
+        current_branch = subprocess.run(
+            ["git", "branch", "--show-current"],
+            cwd=str(repo_path), capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        if current_branch != head_branch:
+            archive = subprocess.run(
+                ["git", "archive", "--format=tar", head_branch],
+                cwd=str(repo_path), capture_output=True, check=False,
+            )
+            if archive.returncode:
+                console.print(
+                    f"[bold red]Could not read head branch '{head_branch}':[/bold red] "
+                    f"{archive.stderr.decode(errors='replace')}"
+                )
+                raise typer.Exit(code=1)
+            snapshot = tempfile.TemporaryDirectory(prefix="devsecops-head-")
+            with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as bundle:
+                bundle.extractall(snapshot.name)
+            analysis_path = Path(snapshot.name)
+            console.print(f"• Analysis source: PR head branch [italic]{head_branch}[/italic]")
+
+    extractor = ContextExtractor(str(analysis_path))
     candidates = extractor.extract_candidates_from_diff(diff_text)
     if not candidates:
+        if snapshot:
+            snapshot.cleanup()
         console.print("[yellow]No Python changes or vulnerability candidates detected in diff.[/yellow]")
         return
 
     console.print(f"Extracted [bold]{len(candidates)}[/bold] candidate(s) for verification.")
 
     orchestrator = OrchestrationPipeline(
-        repo_path=str(repo_path),
+        repo_path=str(analysis_path),
         sandbox_driver=driver,
         test_command=test_cmd
     )
 
     pr_ref = f"{base_branch or 'main'}...{head_branch or 'HEAD'}"
     report = orchestrator.run(candidates, pr_ref=pr_ref)
+    if snapshot:
+        snapshot.cleanup()
 
     # Print summary table
     table = Table(title="Autonomous Remediation Summary")
@@ -126,45 +163,137 @@ def scan(
 
     console.print(table)
 
-    # Apply verified patches to repository and create remediation Git branch
-    if apply_to_repo and report.successfully_remediated > 0:
-        import subprocess
-        for rec in report.records:
-            if rec.status == PipelineStage.REMEDIATION_SUCCESS and rec.final_verified_patch:
-                patch = rec.final_verified_patch
-                console.print(f"\n[bold green]Applying verified patch for {rec.candidate.id}...[/bold green]")
-                
-                # 1. Write patched file contents to actual repository on disk
-                for rel_path, content in patch.modified_files.items():
-                    target_file_path = repo_path / rel_path
-                    target_file_path.parent.mkdir(parents=True, exist_ok=True)
-                    target_file_path.write_text(content, encoding="utf-8")
-                    console.print(f"  • Updated file on disk: [bold cyan]{rel_path}[/bold cyan]")
+    remediation_branch = None
+    remediation_worktree = None
+    if create_branch and report.successfully_remediated > 0:
+        source_ref = head_branch or _current_branch(repo_path)
+        try:
+            remediation_branch, remediation_worktree = _create_remediation_branch(
+                repo_path, source_ref, report.records
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            console.print(f"[bold red]Could not create remediation branch:[/bold red] {exc}")
+        if remediation_branch:
+            report.summary_markdown += (
+                f"\n\n## Verified Remediation Branch\n"
+                f"- **Branch:** `{remediation_branch}`\n"
+                f"- **Checkout:** `{remediation_worktree}`\n"
+                f"- **Based on:** `{source_ref}`\n"
+            )
 
-                # 2. Create Git remediation branch and commit fix if inside a Git repository
-                if create_branch and (repo_path / ".git").exists():
-                    try:
-                        branch_name = f"remediation/{rec.candidate.id.lower()}-fix"
-                        subprocess.run(["git", "checkout", "-B", branch_name], cwd=str(repo_path), capture_output=True, check=True)
-                        for rel_path in patch.modified_files.keys():
-                            subprocess.run(["git", "add", rel_path], cwd=str(repo_path), capture_output=True, check=True)
-                        commit_msg = (
-                            f"fix(security): autonomous remediation for {rec.candidate.id}\n\n"
-                            f"OWASP Classification: {rec.candidate.owasp_category.value}\n"
-                            f"Root Cause: {patch.root_cause_analysis}\n"
-                            f"Verified non-regressive by Autonomous DevSecOps Multi-Agent Framework."
-                        )
-                        subprocess.run(["git", "commit", "-m", commit_msg], cwd=str(repo_path), capture_output=True, check=True)
-                        console.print(f"  • Created Git remediation branch: [bold green]{branch_name}[/bold green]")
-                        console.print(f"  • Committed verified patch with signature to Git history.")
-                    except Exception as ge:
-                        console.print(f"[yellow]Notice: Could not automatically commit to Git branch: {ge}[/yellow]")
+    if remediation_branch:
+        console.print(f"[bold green]Created remediation branch:[/bold green] {remediation_branch}")
+        console.print(f"[bold green]Branch checkout:[/bold green] {remediation_worktree}")
+    elif create_branch and report.successfully_remediated == 0:
+        console.print("[yellow]No remediation branch created: no candidate completed verified remediation.[/yellow]")
 
     if output_report:
         out_p = Path(output_report)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(report.summary_markdown, encoding="utf-8")
         console.print(f"[bold green]Report written to:[/bold green] {output_report}")
+
+
+def _current_branch(repo_path: Path) -> str:
+    result = subprocess.run(
+        ["git", "branch", "--show-current"],
+        cwd=str(repo_path), capture_output=True, text=True, check=False,
+    )
+    branch = result.stdout.strip()
+    if result.returncode or not branch:
+        raise RuntimeError("could not determine the current source branch")
+    return branch
+
+
+def _create_remediation_branch(repo_path, source_ref, records):
+    """Apply verified patches in a new checkout without switching source branches."""
+    verified_files = {}
+    for record in records:
+        if record.status != PipelineStage.REMEDIATION_SUCCESS or not record.final_verified_patch:
+            continue
+        for relative_path, content in record.final_verified_patch.modified_files.items():
+            normalized = Path(relative_path.replace("\\", "/"))
+            if normalized.is_absolute() or ".." in normalized.parts or ".git" in normalized.parts:
+                raise ValueError(f"patch contains an unsafe path: {relative_path}")
+            key = normalized.as_posix()
+            if key in verified_files and verified_files[key] != content:
+                raise ValueError(f"verified patches conflict on '{key}'; no branch was created")
+            verified_files[key] = content
+
+    if not verified_files:
+        return None, None
+
+    slug = re.sub(r"[^a-z0-9-]+", "-", source_ref.lower()).strip("-")[:48] or "head"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    base_name = f"vulnerability/remediation-{slug}-{stamp}"
+    worktree_root = repo_path.parent / f"{repo_path.name}-remediation-{slug}-{stamp}"
+    branch_name = base_name
+    suffix = 1
+    while True:
+        exists = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            cwd=str(repo_path), check=False,
+        ).returncode == 0
+        candidate_path = worktree_root if suffix == 1 else worktree_root.with_name(f"{worktree_root.name}-{suffix}")
+        if not exists and not candidate_path.exists():
+            worktree_path = candidate_path
+            break
+        suffix += 1
+        branch_name = f"{base_name}-{suffix}"
+
+    add_result = subprocess.run(
+        ["git", "worktree", "add", "-b", branch_name, str(worktree_path), source_ref],
+        cwd=str(repo_path), capture_output=True, text=True, check=False,
+    )
+    if add_result.returncode:
+        raise RuntimeError(add_result.stderr.strip() or "git worktree add failed")
+
+    try:
+        for relative_path, content in verified_files.items():
+            target = (worktree_path / relative_path).resolve()
+            try:
+                target.relative_to(worktree_path.resolve())
+            except ValueError as exc:
+                raise ValueError(f"patch path escapes remediation checkout: {relative_path}") from exc
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        add_files = subprocess.run(
+            ["git", "add", "--", *verified_files.keys()],
+            cwd=str(worktree_path), capture_output=True, text=True, check=False,
+        )
+        if add_files.returncode:
+            raise RuntimeError(add_files.stderr.strip() or "could not stage verified files")
+
+        commit_args = ["git"]
+        identity_name = subprocess.run(
+            ["git", "config", "user.name"], cwd=str(worktree_path), capture_output=True, text=True, check=False
+        ).stdout.strip()
+        identity_email = subprocess.run(
+            ["git", "config", "user.email"], cwd=str(worktree_path), capture_output=True, text=True, check=False
+        ).stdout.strip()
+        if not identity_name:
+            commit_args.extend(["-c", "user.name=DevSecOps Remediation Agent"])
+        if not identity_email:
+            commit_args.extend(["-c", "user.email=devsecops-agent@localhost"])
+        commit_args.extend(["commit", "-m", f"Apply verified remediation for {source_ref}"])
+        commit = subprocess.run(
+            commit_args, cwd=str(worktree_path), capture_output=True, text=True, check=False
+        )
+        if commit.returncode:
+            raise RuntimeError(commit.stderr.strip() or "could not commit verified remediation")
+    except Exception:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(worktree_path)],
+            cwd=str(repo_path), capture_output=True, text=True, check=False,
+        )
+        subprocess.run(
+            ["git", "branch", "-D", branch_name],
+            cwd=str(repo_path), capture_output=True, text=True, check=False,
+        )
+        raise
+
+    return branch_name, worktree_path
 
 
 @app.command()

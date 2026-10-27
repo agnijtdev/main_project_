@@ -1,5 +1,6 @@
 import io
 import os
+import shlex
 import tarfile
 import time
 from pathlib import Path
@@ -81,7 +82,7 @@ class DockerSandbox(BaseSandbox):
         tar_stream = io.BytesIO()
         with tarfile.open(fileobj=tar_stream, mode="w") as tar:
             for item in local_src.rglob("*"):
-                if any(ignored in item.parts for ignored in [".git", "__pycache__", ".pytest_cache", ".sandbox_scratch"]):
+                if any(ignored in item.parts for ignored in [".git", "__pycache__", ".pytest_cache", ".sandbox_scratch"]) or item.name == ".env":
                     continue
                 rel_path = item.relative_to(local_src)
                 tar.add(item, arcname=str(rel_path))
@@ -137,14 +138,18 @@ class DockerSandbox(BaseSandbox):
         timed_out = False
 
         try:
+            bounded_command = f"timeout --signal=TERM --kill-after=2 {int(cmd_timeout)}s /bin/sh -c {shlex.quote(command)}"
             exec_res = self.container.exec_run(
-                cmd=["/bin/sh", "-c", command],
+                cmd=["/bin/sh", "-c", bounded_command],
                 workdir="/workspace",
-                environment={"PYTHONPATH": "/workspace"}
+                environment={"PYTHONPATH": "/workspace"},
+                demux=True,
             )
-            stdout = exec_res.output.decode("utf-8", errors="replace")
-            stderr = ""
+            out, err = exec_res.output
+            stdout = (out or b"").decode("utf-8", errors="replace")
+            stderr = (err or b"").decode("utf-8", errors="replace")
             exit_code = exec_res.exit_code
+            timed_out = exit_code == 124
         except Exception as e:
             stdout = ""
             stderr = f"Container execution error: {str(e)}"

@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -23,16 +24,15 @@ class LocalIsolatedSandbox(BaseSandbox):
 
     def start(self) -> None:
         source_dir = Path(self.workspace_path).resolve()
-        parent_dir = source_dir.parent / ".sandbox_scratch"
-        parent_dir.mkdir(parents=True, exist_ok=True)
-        self.sandbox_root = parent_dir / f"sandbox_{self.scratch_id}"
+        self.sandbox_root = Path(tempfile.mkdtemp(prefix=f"devsecops-sandbox-{self.scratch_id}-"))
 
         # Copy entire source workspace into isolated sandbox
         if source_dir.exists():
             shutil.copytree(
                 source_dir,
                 self.sandbox_root,
-                ignore=shutil.ignore_patterns(".git", ".sandbox_scratch", "__pycache__", ".pytest_cache")
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".git", ".sandbox_scratch", "__pycache__", ".pytest_cache", ".env")
             )
         else:
             self.sandbox_root.mkdir(parents=True, exist_ok=True)

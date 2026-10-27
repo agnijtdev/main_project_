@@ -49,8 +49,6 @@ def scan(
     # 1. Handle remote Git repository URL (e.g. https://github.com/...)
     temp_clone_dir = None
     if repo.startswith("http://") or repo.startswith("https://") or repo.startswith("git@"):
-        import tempfile
-        import subprocess
         temp_clone_dir = tempfile.mkdtemp(prefix="devsecops_repo_")
         console.print(f"• Cloning remote repository [italic]{repo}[/italic] into sandbox workspace...")
         subprocess.run(["git", "clone", repo, temp_clone_dir], check=True)
